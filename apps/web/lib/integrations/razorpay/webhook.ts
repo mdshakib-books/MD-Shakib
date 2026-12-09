@@ -38,7 +38,7 @@ export function validateWebhookSignature(
 export async function processRazorpayWebhook(
   rawBody: string,
   signature: string,
-  options: { adminDb?: any; razorpayClient?: any } = {}
+  options: { adminDb?: any; razorpayClient?: any; eventId?: string | null } = {}
 ) {
   const { mode, config: razorpay } = resolveRazorpayExecution("webhook processing");
 
@@ -69,51 +69,96 @@ export async function processRazorpayWebhook(
   const adminDb = options.adminDb || createAdminClient();
   const eventType = typeof event.event === "string" ? event.event.trim() : "";
   const payload = event.payload;
-  const eventId = typeof event.id === "string" && event.id.trim() ? event.id.trim() : null;
+  const headerEventId = typeof options.eventId === "string" && options.eventId.trim() ? options.eventId.trim() : null;
+  const bodyEventId = typeof event.id === "string" && event.id.trim() ? event.id.trim() : null;
+  const eventId =
+    headerEventId ||
+    bodyEventId ||
+    `rzp_hash:${crypto.createHash("sha256").update(rawBody).digest("hex")}`;
 
-  // Durable Webhook Idempotency & In-Flight Lock Check
-  if (eventId) {
-    const { data: existingEvent } = await adminDb
-      .from("webhook_events")
-      .select("id, status")
-      .eq("event_id", eventId)
-      .maybeSingle();
+  // Atomic Database-Enforced Webhook Idempotency & In-Flight Lock
+  let usedAtomicLockRpc = false;
+  if (typeof adminDb.rpc === "function") {
+    const { data: lockRes, error: lockErr } = await adminDb.rpc("acquire_webhook_event_lock", {
+      p_event_id: eventId,
+      p_provider: "Razorpay",
+      p_event_type: eventType || "unknown",
+      p_payload: event,
+    });
 
-    if (existingEvent) {
-      if (existingEvent.status === "completed") {
-        return { status: "idempotent_ok", reason: "Webhook event already processed" };
-      }
-      if (existingEvent.status === "processing") {
+    if (!lockErr && lockRes && typeof lockRes === "object") {
+      usedAtomicLockRpc = true;
+      if (!lockRes.acquired) {
+        if (lockRes.status === "completed") {
+          return { status: "idempotent_ok", reason: "Webhook event already processed" };
+        }
         return {
           status: "in_flight_duplicate",
           reason: "Webhook event is currently being processed by another worker",
         };
       }
-      await adminDb
+    } else if (
+      lockErr &&
+      !/could not find the function|does not exist|not a function/i.test(lockErr.message || "")
+    ) {
+      throw new Error(`Webhook idempotency lock failed: ${lockErr.message}`);
+    }
+  }
+
+  // Fallback for lightweight unit-test mocks without acquire_webhook_event_lock RPC:
+  // still relies on unique insert conflict rather than check-then-insert.
+  if (!usedAtomicLockRpc) {
+    const { error: insertErr } = await adminDb.from("webhook_events").insert({
+      event_id: eventId,
+      provider: "Razorpay",
+      event_type: eventType || "unknown",
+      status: "processing",
+      payload: event,
+    });
+
+    if (insertErr) {
+      const { data: existingEvent } = await adminDb
+        .from("webhook_events")
+        .select("id, status")
+        .eq("event_id", eventId)
+        .maybeSingle();
+
+      if (existingEvent?.status === "completed") {
+        return { status: "idempotent_ok", reason: "Webhook event already processed" };
+      }
+      if (existingEvent?.status === "processing") {
+        return {
+          status: "in_flight_duplicate",
+          reason: "Webhook event is currently being processed by another worker",
+        };
+      }
+      // Retry failed event conditionally
+      const { data: claimed } = await adminDb
         .from("webhook_events")
         .update({
           status: "processing",
+          error_message: null,
           updated_at: new Date().toISOString(),
         })
-        .eq("event_id", eventId);
-    } else {
-      await adminDb.from("webhook_events").insert({
-        event_id: eventId,
-        provider: "Razorpay",
-        event_type: eventType || "unknown",
-        status: "processing",
-        payload: event,
-      });
+        .eq("event_id", eventId)
+        .eq("status", "failed")
+        .select("id")
+        .maybeSingle();
+
+      if (!claimed) {
+        return {
+          status: "in_flight_duplicate",
+          reason: "Webhook event is currently being processed by another worker",
+        };
+      }
     }
   }
 
   const markEventCompleted = async () => {
-    if (eventId) {
-      await adminDb
-        .from("webhook_events")
-        .update({ status: "completed", updated_at: new Date().toISOString() })
-        .eq("event_id", eventId);
-    }
+    await adminDb
+      .from("webhook_events")
+      .update({ status: "completed", error_message: null, updated_at: new Date().toISOString() })
+      .eq("event_id", eventId);
   };
 
   const finalizeOutcome = async <T extends Record<string, any>>(outcome: T): Promise<T> => {
@@ -430,12 +475,17 @@ export async function processRazorpayWebhook(
         return finalizeOutcome({ status: "unhandled_event", event: eventType });
     }
   } catch (err: any) {
-    if (eventId) {
-      await adminDb
-        .from("webhook_events")
-        .update({ status: "failed", updated_at: new Date().toISOString() })
-        .eq("event_id", eventId);
-    }
+    const safeErrorMsg = String(err?.message || "Webhook processing failed")
+      .replace(/rzp_(?:live|test)_[A-Za-z0-9]+/g, "[REDACTED_KEY]")
+      .slice(0, 500);
+    await adminDb
+      .from("webhook_events")
+      .update({
+        status: "failed",
+        error_message: safeErrorMsg,
+        updated_at: new Date().toISOString(),
+      })
+      .eq("event_id", eventId);
     throw err;
   }
 }

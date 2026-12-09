@@ -33,7 +33,8 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    const { orderId, reason, description, items, evidenceUrls, pickupAddress } = parsedBody.data;
+    const { orderId, reason, description, items, evidenceUrls, pickupAddress, idempotencyKey } =
+      parsedBody.data;
 
     if (!orderId || !reason || !Array.isArray(items) || !items.length) {
       return NextResponse.json(
@@ -47,6 +48,43 @@ export async function POST(req: NextRequest) {
         { error: "Invalid orderId format." },
         { status: 400, headers: NO_STORE_HEADERS }
       );
+    }
+
+    for (const item of items) {
+      if (
+        !item ||
+        typeof item !== "object" ||
+        !isValidUuid(item.orderItemId) ||
+        typeof item.quantity !== "number" ||
+        !Number.isInteger(item.quantity) ||
+        item.quantity <= 0 ||
+        item.quantity > 99
+      ) {
+        return NextResponse.json(
+          { error: "Each return item must include a valid orderItemId and positive whole quantity." },
+          { status: 400, headers: NO_STORE_HEADERS }
+        );
+      }
+    }
+
+    let validatedPickupAddress: Record<string, any> | undefined;
+    if (pickupAddress !== undefined && pickupAddress !== null) {
+      if (typeof pickupAddress !== "object" || Array.isArray(pickupAddress)) {
+        return NextResponse.json(
+          { error: "Invalid pickupAddress format." },
+          { status: 400, headers: NO_STORE_HEADERS }
+        );
+      }
+      if (
+        pickupAddress.pincode !== undefined &&
+        !/^\d{6}$/.test(String(pickupAddress.pincode).trim())
+      ) {
+        return NextResponse.json(
+          { error: "Invalid pickupAddress pincode (must be 6 digits)." },
+          { status: 400, headers: NO_STORE_HEADERS }
+        );
+      }
+      validatedPickupAddress = pickupAddress;
     }
 
     const evidenceCheck = sanitizeAttachmentUrls(evidenceUrls, 5);
@@ -65,7 +103,8 @@ export async function POST(req: NextRequest) {
       description,
       items,
       evidenceUrls: evidenceCheck.urls,
-      pickupAddress,
+      pickupAddress: validatedPickupAddress,
+      idempotencyKey: typeof idempotencyKey === "string" ? idempotencyKey : undefined,
     });
 
     if (!result.success) {

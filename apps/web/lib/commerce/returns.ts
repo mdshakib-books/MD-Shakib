@@ -1,6 +1,7 @@
 import { createAdminClient } from "@/lib/supabase/admin";
 import { initiateRazorpayRefund } from "@/lib/integrations/razorpay/service";
 import { getDelhiveryConfig } from "@/lib/integrations/delhivery/client";
+import { isValidUuid } from "@/lib/security/http";
 
 export const RETURN_WINDOW_DAYS = 7;
 
@@ -163,130 +164,107 @@ export interface CreateReturnRequestParams {
   description?: string;
   items: {
     orderItemId: string;
-    bookId: string;
+    bookId?: string;
     variantId?: string;
     quantity: number;
     reason?: string;
   }[];
   evidenceUrls?: string[];
   pickupAddress?: any;
+  idempotencyKey?: string;
 }
 
 /**
- * Creates a customer return or replacement request (2.15).
+ * Creates a customer return or replacement request atomically (2.15).
+ * Uses `create_return_request_atomic` RPC which locks the parent order `FOR UPDATE`,
+ * prevents concurrent TOCTOU duplicate/over-quantity submissions, and derives all
+ * product IDs, unit prices, and discounted refund estimates strictly from `order_items`.
  */
 export async function createCustomerReturnRequest(
   params: CreateReturnRequestParams,
   deps?: { adminDb?: any }
 ): Promise<{ success: boolean; returnRequestId?: string; returnNumber?: string; error?: string }> {
-  const { orderId, userId, requestType, reason, description, items, evidenceUrls, pickupAddress } = params;
+  const { orderId, userId, reason, description, items, evidenceUrls, pickupAddress, idempotencyKey } =
+    params;
 
-  if (!items || items.length === 0) {
+  if (!isValidUuid(orderId) || !isValidUuid(userId)) {
+    return { success: false, error: "Invalid order or user identifier." };
+  }
+
+  const cleanReason = typeof reason === "string" ? reason.trim() : "";
+  if (!cleanReason) {
+    return { success: false, error: "Return reason is required." };
+  }
+
+  if (!items || !Array.isArray(items) || items.length === 0) {
     return { success: false, error: "At least one item must be selected for return." };
   }
 
-  // 1. Verify eligibility
-  const eligibility = await checkOrderReturnEligibility(orderId, userId, deps);
-  if (!eligibility.isEligible) {
-    return {
-      success: false,
-      error: `Return request rejected: ${eligibility.reasons.join(" ")}`,
-    };
-  }
-
-  const itemMap = new Map(eligibility.items.map((i) => [i.orderItemId, i]));
-  let estimatedRefundAmount = 0;
+  const seenOrderItemIds = new Set<string>();
+  const normalizedItems: Array<{ order_item_id: string; quantity: number; reason: string }> = [];
 
   for (const requestedItem of items) {
-    const elig = itemMap.get(requestedItem.orderItemId);
-    if (!elig) {
-      return { success: false, error: `Invalid item selected: ${requestedItem.orderItemId}` };
+    if (!requestedItem || !isValidUuid(requestedItem.orderItemId)) {
+      return { success: false, error: "Invalid order item identifier." };
     }
-    if (requestedItem.quantity <= 0 || requestedItem.quantity > elig.returnableQuantity) {
+    const cleanItemId = requestedItem.orderItemId.trim();
+    if (seenOrderItemIds.has(cleanItemId)) {
+      return { success: false, error: `Duplicate item selected: ${cleanItemId}` };
+    }
+    seenOrderItemIds.add(cleanItemId);
+
+    if (
+      typeof requestedItem.quantity !== "number" ||
+      !Number.isFinite(requestedItem.quantity) ||
+      !Number.isInteger(requestedItem.quantity) ||
+      requestedItem.quantity <= 0 ||
+      requestedItem.quantity > 99
+    ) {
       return {
         success: false,
-        error: `Requested quantity (${requestedItem.quantity}) exceeds returnable limit (${elig.returnableQuantity}) for ${elig.title}.`,
+        error: "Return quantity must be a positive whole number.",
       };
     }
-    estimatedRefundAmount += elig.unitPrice * requestedItem.quantity;
+
+    normalizedItems.push({
+      order_item_id: cleanItemId,
+      quantity: requestedItem.quantity,
+      reason:
+        typeof requestedItem.reason === "string" && requestedItem.reason.trim()
+          ? requestedItem.reason.trim().slice(0, 500)
+          : cleanReason,
+    });
   }
 
   const adminDb = deps?.adminDb || createAdminClient();
 
-  // Generate sequence-based return number: RET-YYYYMM-XXXXX
-  const datePrefix = new Date().toISOString().slice(0, 7).replace("-", "");
-  const returnNumber = `RET-${datePrefix}-${Math.floor(10000 + Math.random() * 90000)}`;
+  const { data: rpcRes, error: rpcErr } = await adminDb.rpc("create_return_request_atomic", {
+    p_order_id: orderId.trim(),
+    p_user_id: userId.trim(),
+    p_reason: cleanReason.slice(0, 500),
+    p_description: typeof description === "string" ? description.trim().slice(0, 2000) : null,
+    p_items: normalizedItems,
+    p_evidence_urls: evidenceUrls || [],
+    p_pickup_address: pickupAddress || null,
+    p_idempotency_key: typeof idempotencyKey === "string" ? idempotencyKey.trim() : null,
+  });
 
-  // Default to order shipping address if pickup address omitted
-  let finalPickupAddress = pickupAddress;
-  if (!finalPickupAddress) {
-    const { data: order } = await adminDb
-      .from("orders")
-      .select("address_snapshot")
-      .eq("id", orderId)
-      .single();
-    finalPickupAddress = order?.address_snapshot;
+  if (rpcErr) {
+    return { success: false, error: rpcErr.message || "Failed to create return request record." };
   }
 
-  const { data: returnReq, error: reqErr } = await adminDb
-    .from("return_requests")
-    .insert({
-      return_number: returnNumber,
-      order_id: orderId,
-      customer_id: userId,
-      request_type: "return_refund",
-      reason,
-      description: description || null,
-      status: "submitted",
-      evidence_urls: evidenceUrls || [],
-      pickup_address: finalPickupAddress || {},
-      refund_amount: estimatedRefundAmount,
-    })
-    .select("id, return_number")
-    .single();
-
-  if (reqErr || !returnReq) {
-    return { success: false, error: reqErr?.message || "Failed to create return request record." };
-  }
-
-  // Insert item rows
-  const itemRows = items.map((i) => {
-    const elig = itemMap.get(i.orderItemId)!;
+  const result = rpcRes as any;
+  if (!result?.success) {
     return {
-      return_request_id: returnReq.id,
-      order_item_id: i.orderItemId,
-      book_id: i.bookId,
-      variant_id: i.variantId || null,
-      quantity: i.quantity,
-      unit_price: elig.unitPrice,
-      reason: i.reason || reason,
+      success: false,
+      error: result?.error || "Failed to create return request record.",
     };
-  });
-
-  const { error: itemsErr } = await adminDb.from("return_request_items").insert(itemRows);
-  if (itemsErr) {
-    console.error("Error inserting return request items:", itemsErr);
   }
-
-  // Audit log
-  await adminDb.from("audit_logs").insert({
-    action: "CUSTOMER_RETURN_REQUEST_CREATED",
-    model_name: "return_requests",
-    model_id: returnReq.id,
-    user_id: userId,
-    new_values: {
-      return_number: returnReq.return_number,
-      order_id: orderId,
-      type: requestType,
-      items_count: items.length,
-      estimated_refund: estimatedRefundAmount,
-    },
-  });
 
   return {
     success: true,
-    returnRequestId: returnReq.id,
-    returnNumber: returnReq.return_number,
+    returnRequestId: result.return_request_id,
+    returnNumber: result.return_number,
   };
 }
 

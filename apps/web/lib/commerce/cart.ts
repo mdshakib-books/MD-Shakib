@@ -11,7 +11,32 @@ import {
   calculateOrderFees,
   roundCurrency,
 } from "@/lib/commerce/pricing";
+import { isValidUuid } from "@/lib/security/http";
 import type { Database } from "@/types/database.types";
+
+const MAX_CART_ITEM_QUANTITY = 99;
+
+function parseValidCartQuantity(
+  quantity: unknown,
+  allowZero: boolean
+): { valid: true; value: number } | { valid: false; error: string } {
+  if (typeof quantity !== "number" || !Number.isFinite(quantity) || !Number.isInteger(quantity)) {
+    return {
+      valid: false,
+      error: "Quantity must be a valid whole number.",
+    };
+  }
+  const min = allowZero ? 0 : 1;
+  if (quantity < min || quantity > MAX_CART_ITEM_QUANTITY) {
+    return {
+      valid: false,
+      error: allowZero
+        ? `Quantity must be between 0 and ${MAX_CART_ITEM_QUANTITY}.`
+        : `Quantity must be between 1 and ${MAX_CART_ITEM_QUANTITY}.`,
+    };
+  }
+  return { valid: true, value: quantity };
+}
 
 export type CartItemRow = Database["public"]["Tables"]["cart_items"]["Row"];
 
@@ -43,6 +68,13 @@ export interface CustomerCartSummary {
  * Ensures the authenticated customer has a row in public.carts.
  */
 export async function getOrCreateCustomerCartId(userId: string): Promise<string> {
+  if (!isValidUuid(userId)) {
+    throw new Error("Invalid customer identifier.");
+  }
+  const authUser = await getAuthenticatedUser();
+  if (!authUser || authUser.id !== userId) {
+    throw new Error("Unauthorized cart access.");
+  }
   const supabase = await createClient();
 
   const { data: existingCart } = await supabase
@@ -170,14 +202,23 @@ export async function addToCart(bookId: string, quantity: number = 1): Promise<{
     return { success: false, error: "Please log in to add books to your cart." };
   }
 
-  const qty = Math.max(1, quantity);
+  if (!isValidUuid(bookId)) {
+    return { success: false, error: "Invalid book identifier." };
+  }
+  const cleanBookId = bookId.trim();
+
+  const qtyCheck = parseValidCartQuantity(quantity, false);
+  if (!qtyCheck.valid) {
+    return { success: false, error: qtyCheck.error };
+  }
+  const qty = qtyCheck.value;
   const supabase = await createClient();
 
   // Validate book exists and is active
   const { data: book, error: bookErr } = await supabase
     .from("books")
     .select("id, price, discount, stock, is_active")
-    .eq("id", bookId)
+    .eq("id", cleanBookId)
     .single();
 
   if (bookErr || !book || !book.is_active) {
@@ -189,21 +230,21 @@ export async function addToCart(bookId: string, quantity: number = 1): Promise<{
   }
 
   const cartId = await getOrCreateCustomerCartId(user.id);
-  const effectivePrice =
-    book.discount > 0
-      ? Number((Number(book.price) * (1 - book.discount / 100)).toFixed(2))
-      : Number(book.price);
+  const effectivePrice = calculateDiscountedUnitPrice(book.price, book.discount);
 
   // Check if item already in cart
   const { data: existingItem } = await supabase
     .from("cart_items")
     .select("id, quantity")
     .eq("cart_id", cartId)
-    .eq("book_id", bookId)
+    .eq("book_id", cleanBookId)
     .maybeSingle();
 
   if (existingItem) {
     const newQty = existingItem.quantity + qty;
+    if (newQty > MAX_CART_ITEM_QUANTITY) {
+      return { success: false, error: `Maximum ${MAX_CART_ITEM_QUANTITY} copies per title allowed in cart.` };
+    }
     if (newQty > book.stock) {
       return { success: false, error: `Cannot add more than available stock (${book.stock} copies).` };
     }
@@ -211,7 +252,8 @@ export async function addToCart(bookId: string, quantity: number = 1): Promise<{
     const { error: updateErr } = await supabase
       .from("cart_items")
       .update({ quantity: newQty, price: effectivePrice })
-      .eq("id", existingItem.id);
+      .eq("id", existingItem.id)
+      .eq("cart_id", cartId);
 
     if (updateErr) return { success: false, error: updateErr.message };
   } else {
@@ -219,7 +261,7 @@ export async function addToCart(bookId: string, quantity: number = 1): Promise<{
       .from("cart_items")
       .insert({
         cart_id: cartId,
-        book_id: bookId,
+        book_id: cleanBookId,
         quantity: qty,
         price: effectivePrice,
       });
@@ -239,19 +281,69 @@ export async function updateCartQuantity(cartItemIdOrBookId: string, quantity: n
   const user = await getAuthenticatedUser();
   if (!user) return { success: false, error: "Authentication required." };
 
-  const supabase = await createClient();
+  if (!isValidUuid(cartItemIdOrBookId)) {
+    return { success: false, error: "Invalid cart item identifier." };
+  }
+  const cleanId = cartItemIdOrBookId.trim();
 
-  if (quantity <= 0) {
+  const qtyCheck = parseValidCartQuantity(quantity, true);
+  if (!qtyCheck.valid) {
+    return { success: false, error: qtyCheck.error };
+  }
+  const safeQty = qtyCheck.value;
+
+  const supabase = await createClient();
+  const cartId = await getOrCreateCustomerCartId(user.id);
+
+  // Resolve cart item strictly within the authenticated user's cart using parameterized .eq() filters
+  let { data: targetItem, error: lookupErr } = await supabase
+    .from("cart_items")
+    .select("id, book_id")
+    .eq("cart_id", cartId)
+    .eq("id", cleanId)
+    .maybeSingle();
+
+  if (!lookupErr && !targetItem) {
+    const byBook = await supabase
+      .from("cart_items")
+      .select("id, book_id")
+      .eq("cart_id", cartId)
+      .eq("book_id", cleanId)
+      .maybeSingle();
+    targetItem = byBook.data;
+    lookupErr = byBook.error;
+  }
+
+  if (lookupErr) return { success: false, error: lookupErr.message };
+  if (!targetItem) return { success: false, error: "Cart item not found." };
+
+  if (safeQty === 0) {
     const { error } = await supabase
       .from("cart_items")
       .delete()
-      .or(`id.eq.${cartItemIdOrBookId},book_id.eq.${cartItemIdOrBookId}`);
+      .eq("id", targetItem.id)
+      .eq("cart_id", cartId);
     if (error) return { success: false, error: error.message };
   } else {
+    const { data: book, error: bookErr } = await supabase
+      .from("books")
+      .select("id, price, discount, stock, is_active")
+      .eq("id", targetItem.book_id)
+      .single();
+
+    if (bookErr || !book || !book.is_active) {
+      return { success: false, error: "This book is currently unavailable." };
+    }
+    if (safeQty > book.stock) {
+      return { success: false, error: `Only ${book.stock} copies available in stock.` };
+    }
+
+    const effectivePrice = calculateDiscountedUnitPrice(book.price, book.discount);
     const { error } = await supabase
       .from("cart_items")
-      .update({ quantity })
-      .or(`id.eq.${cartItemIdOrBookId},book_id.eq.${cartItemIdOrBookId}`);
+      .update({ quantity: safeQty, price: effectivePrice })
+      .eq("id", targetItem.id)
+      .eq("cart_id", cartId);
     if (error) return { success: false, error: error.message };
   }
 
@@ -267,13 +359,31 @@ export async function removeCartItem(cartItemIdOrBookId: string): Promise<{ succ
   const user = await getAuthenticatedUser();
   if (!user) return { success: false, error: "Authentication required." };
 
+  if (!isValidUuid(cartItemIdOrBookId)) {
+    return { success: false, error: "Invalid cart item identifier." };
+  }
+  const cleanId = cartItemIdOrBookId.trim();
+
   const supabase = await createClient();
-  const { error } = await supabase
+  const cartId = await getOrCreateCustomerCartId(user.id);
+
+  const { data: deletedById, error: delIdErr } = await supabase
     .from("cart_items")
     .delete()
-    .or(`id.eq.${cartItemIdOrBookId},book_id.eq.${cartItemIdOrBookId}`);
+    .eq("cart_id", cartId)
+    .eq("id", cleanId)
+    .select("id");
 
-  if (error) return { success: false, error: error.message };
+  if (delIdErr) return { success: false, error: delIdErr.message };
+
+  if (!deletedById || deletedById.length === 0) {
+    const { error: delBookErr } = await supabase
+      .from("cart_items")
+      .delete()
+      .eq("cart_id", cartId)
+      .eq("book_id", cleanId);
+    if (delBookErr) return { success: false, error: delBookErr.message };
+  }
 
   revalidatePath("/cart");
   revalidatePath("/checkout");
@@ -433,7 +543,18 @@ export async function mergeGuestCart(
     return { success: false, error: "Authentication required to merge cart." };
   }
 
-  if (!guestItems || guestItems.length === 0) {
+  const validGuestItems = (guestItems || []).filter(
+    (i) =>
+      i &&
+      isValidUuid(i.bookId) &&
+      typeof i.quantity === "number" &&
+      Number.isFinite(i.quantity) &&
+      Number.isInteger(i.quantity) &&
+      i.quantity >= 1 &&
+      i.quantity <= MAX_CART_ITEM_QUANTITY
+  );
+
+  if (validGuestItems.length === 0) {
     const currentCart = await getCustomerCart();
     return { success: true, cart: currentCart };
   }
@@ -443,9 +564,9 @@ export async function mergeGuestCart(
   // 1. Attempt atomic stored procedure merge
   const { data: rpcRes, error: rpcErr } = await supabase.rpc("merge_cart_atomic", {
     p_user_id: user.id,
-    p_guest_items: guestItems.map((i) => ({
-      book_id: i.bookId,
-      quantity: Number(i.quantity) || 1,
+    p_guest_items: validGuestItems.map((i) => ({
+      book_id: i.bookId.trim(),
+      quantity: i.quantity,
     })),
     p_merge_token: mergeToken || undefined,
   });
@@ -464,7 +585,7 @@ export async function mergeGuestCart(
   const cartId = await getOrCreateCustomerCartId(user.id);
 
   // Fetch book catalog details
-  const bookIds = guestItems.map((i) => i.bookId);
+  const bookIds = validGuestItems.map((i) => i.bookId.trim());
   const bookMap = await fetchBooksByIds(bookIds);
 
   // Fetch existing DB cart items
@@ -480,12 +601,12 @@ export async function mergeGuestCart(
 
   const existingMap = new Map((existingItems || []).map((i) => [i.book_id, i]));
 
-  for (const guestItem of guestItems) {
-    const book = bookMap.get(guestItem.bookId);
+  for (const guestItem of validGuestItems) {
+    const book = bookMap.get(guestItem.bookId.trim());
     if (!book || !book.isActive || book.stock <= 0) continue;
 
-    const guestQty = Math.max(1, Number(guestItem.quantity) || 1);
-    const effectivePrice = book.discount > 0 ? Math.round(book.price * (1 - book.discount / 100)) : book.price;
+    const guestQty = guestItem.quantity;
+    const effectivePrice = calculateDiscountedUnitPrice(book.price, book.discount);
 
     const existing = existingMap.get(guestItem.bookId);
 

@@ -45,7 +45,10 @@ export async function POST(req: Request) {
       );
     }
 
-    const result = await processRazorpayWebhook(boundedBody.text, signature);
+    const headerEventId = req.headers.get("x-razorpay-event-id")?.trim() || null;
+    const result = await processRazorpayWebhook(boundedBody.text, signature, {
+      eventId: headerEventId,
+    });
 
     return NextResponse.json(result, { headers: NO_STORE_HEADERS });
   } catch (error: any) {
