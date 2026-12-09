@@ -5,7 +5,7 @@ import { createClient } from "@/lib/supabase/server";
 import { createAdminClient } from "@/lib/supabase/admin";
 import { invalidateCatalogCache } from "@/lib/cache/catalog";
 import { requireStaffPermission, verifyStaffActionPermission } from "./auth";
-import { sendLowStockAlertEmail } from "@/lib/integrations/resend/service";
+import { checkAndTriggerLowStockAlertsInternal } from "./inventory-internal";
 import type { Database } from "@/types/database.types";
 
 export type InventoryAdjustmentRow = Database["public"]["Tables"]["inventory_adjustments"]["Row"];
@@ -253,66 +253,18 @@ export async function getInventoryAdjustmentHistory(params?: {
 /**
  * Checks books for low stock (<= 5 units), prevents spam via 24-hr deduplication in stock_alerts,
  * and notifies admin staff via email (Feature 1.22).
+ * Staff-only Server Action (`inventory.view`).
  */
 export async function checkAndTriggerLowStockAlerts(bookIds: string[]): Promise<{
   triggeredCount: number;
   alerts: Array<{ bookId: string; title: string; stock: number }>;
 }> {
-  if (!bookIds || bookIds.length === 0) return { triggeredCount: 0, alerts: [] };
-
-  const adminDb = createAdminClient();
-
-  // 1. Fetch books that are at or below low stock threshold (<= 5)
-  const { data: books, error } = await adminDb
-    .from("books")
-    .select("id, title, stock")
-    .in("id", bookIds)
-    .lte("stock", 5);
-
-  if (error || !books || books.length === 0) {
-    return { triggeredCount: 0, alerts: [] };
+  const perm = await verifyStaffActionPermission("inventory.view");
+  if (!perm.authorized) {
+    throw new Error(perm.error);
   }
 
-  // 2. Query recent alerts within 24 hours to deduplicate
-  const twentyFourHoursAgo = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
-  const { data: recentAlerts } = await adminDb
-    .from("stock_alerts")
-    .select("book_id")
-    .in("book_id", books.map((b) => b.id))
-    .gte("notified_at", twentyFourHoursAgo);
-
-  const recentlyAlertedSet = new Set((recentAlerts || []).map((r) => r.book_id));
-  const newAlerts = books.filter((b) => !recentlyAlertedSet.has(b.id));
-
-  if (newAlerts.length === 0) {
-    return { triggeredCount: 0, alerts: [] };
-  }
-
-  // 3. Record in stock_alerts table
-  const alertInserts = newAlerts.map((b) => ({
-    book_id: b.id,
-    stock_level: b.stock,
-    threshold: 5,
-    status: "active" as const,
-  }));
-
-  await adminDb.from("stock_alerts").insert(alertInserts);
-
-  // 4. Dispatch alert email
-  const formattedAlerts = newAlerts.map((b) => ({
-    bookId: b.id,
-    title: b.title,
-    stock: b.stock,
-  }));
-
-  sendLowStockAlertEmail(formattedAlerts).catch((err) =>
-    console.error("Async low stock alert dispatch error:", err)
-  );
-
-  return {
-    triggeredCount: formattedAlerts.length,
-    alerts: formattedAlerts,
-  };
+  return checkAndTriggerLowStockAlertsInternal(bookIds);
 }
 
 export interface InventoryHistoryEntry {
@@ -339,6 +291,7 @@ export async function getInventoryMovementHistory(params?: {
   movementType?: string;
   limit?: number;
 }): Promise<InventoryHistoryEntry[]> {
+  await requireStaffPermission("inventory.view");
   const adminDb = createAdminClient();
   const limit = Math.max(1, Math.min(200, params?.limit || 50));
 
@@ -408,7 +361,12 @@ export async function recordInventoryMovement(params: {
   newStock?: number;
   error?: string;
 }> {
-  const { bookId, variantId, movementType, quantityChange, reason, orderId, returnId, actorId } = params;
+  const perm = await verifyStaffActionPermission("inventory.manage");
+  if (!perm.authorized) {
+    return { success: false, error: perm.error };
+  }
+
+  const { bookId, variantId, movementType, quantityChange, reason, orderId, returnId } = params;
   const adminDb = createAdminClient();
 
   const { data, error } = await adminDb.rpc("record_inventory_movement_atomic", {
@@ -419,7 +377,7 @@ export async function recordInventoryMovement(params: {
     p_reason: reason,
     p_order_id: orderId || undefined,
     p_return_id: returnId || undefined,
-    p_actor_id: actorId || undefined,
+    p_actor_id: perm.user.id,
   } as any);
 
   if (error || !(data as any)?.success) {

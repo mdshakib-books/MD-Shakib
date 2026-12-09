@@ -16,7 +16,7 @@ import {
   sendAdminNewOrderNotification,
   sendOrderEmails,
 } from "@/lib/integrations/resend/service";
-import { checkAndTriggerLowStockAlerts } from "@/lib/admin/inventory";
+import { checkAndTriggerLowStockAlertsInternal } from "@/lib/admin/inventory-internal";
 import { checkRateLimit } from "@/lib/security/rate-limit";
 import type { CustomerCartSummary } from "./cart";
 
@@ -59,7 +59,7 @@ export interface OrderCheckoutDeps {
   createRazorpayOrderFn?: typeof createRazorpayOrder;
   sendOrderEmailsFn?: typeof sendOrderEmails;
   sendAdminAlertFn?: typeof sendAdminNewOrderNotification;
-  checkLowStockFn?: typeof checkAndTriggerLowStockAlerts;
+  checkLowStockFn?: typeof checkAndTriggerLowStockAlertsInternal;
   revalidateFn?: (paths: string[]) => void;
 }
 
@@ -374,7 +374,7 @@ export async function executeOrderCheckout(
 
   const sendEmails = deps.sendOrderEmailsFn || sendOrderEmails;
   const sendAdminAlert = deps.sendAdminAlertFn || sendAdminNewOrderNotification;
-  const checkLowStock = deps.checkLowStockFn || checkAndTriggerLowStockAlerts;
+  const checkLowStock = deps.checkLowStockFn || checkAndTriggerLowStockAlertsInternal;
 
   if (paymentMethod === "COD") {
     sendEmails({

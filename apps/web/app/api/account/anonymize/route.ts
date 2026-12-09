@@ -43,7 +43,7 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    const res = await anonymizeCustomerAccount(user.id);
+    const res = await anonymizeCustomerAccount();
     if (!res.success) {
       return NextResponse.json(
         { error: res.error },
