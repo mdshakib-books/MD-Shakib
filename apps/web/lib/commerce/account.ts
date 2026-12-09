@@ -67,17 +67,31 @@ export async function getCustomerAccountOverview(): Promise<CustomerAccountOverv
 
 /**
  * Self-service customer account deletion and PII anonymization (2.25).
- * Invokes atomic PostgreSQL RPC to scrub personal data while maintaining financial audit history.
+ * Derives the target user strictly from the authenticated session and invokes
+ * the atomic PostgreSQL RPC to scrub personal data while maintaining financial audit history.
  */
-export async function anonymizeCustomerAccount(userId: string): Promise<{
+export async function anonymizeCustomerAccount(): Promise<{
   success: boolean;
   error?: string;
 }> {
+  const supabase = await createClient();
+  const {
+    data: { user },
+    error: authError,
+  } = await supabase.auth.getUser();
+
+  if (authError || !user) {
+    return {
+      success: false,
+      error: "Authentication required.",
+    };
+  }
+
   const { createAdminClient } = await import("@/lib/supabase/admin");
   const adminDb = createAdminClient();
 
   const { data, error } = await adminDb.rpc("anonymize_customer_account", {
-    p_user_id: userId,
+    p_user_id: user.id,
   });
 
   if (error || !(data as any)?.success) {

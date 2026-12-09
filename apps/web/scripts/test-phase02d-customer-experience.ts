@@ -29,7 +29,6 @@ import {
   sendPhoneVerificationOtp,
   verifyPhoneVerificationOtp,
 } from "../lib/auth/phone";
-import { anonymizeCustomerAccount } from "../lib/commerce/account";
 
 if (!process.env.NEXT_PUBLIC_SUPABASE_URL) {
   process.env.NEXT_PUBLIC_SUPABASE_URL = "http://127.0.0.1:54321";
@@ -493,7 +492,13 @@ async function runTests() {
     await addToWishlist(testUserId1, testBookId);
 
     // Call anonymization RPC
-    const anonRes = await anonymizeCustomerAccount(testUserId1);
+    const { data: anonData, error: anonErr } = await adminDb.rpc("anonymize_customer_account", {
+      p_user_id: testUserId1,
+    });
+    const anonRes = {
+      success: !anonErr && Boolean((anonData as any)?.success),
+      error: (anonData as any)?.error || anonErr?.message,
+    };
     if (anonRes.success) {
       pass("Account anonymization RPC executed successfully");
 
